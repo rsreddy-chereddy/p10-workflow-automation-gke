@@ -1,0 +1,97 @@
+# Applied by deploy/deploy_gke.sh with envsubst (${PROJECT_ID}, ${REGION}, ${IMAGE}, ${SQL_INSTANCE}).
+apiVersion: v1
+kind: Namespace
+metadata: {name: support}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: support-agent
+  namespace: support
+  annotations:
+    iam.gke.io/gcp-service-account: support-agent@${PROJECT_ID}.iam.gserviceaccount.com   # Workload Identity
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: opa-policy, namespace: support}
+data:
+  support.rego: |
+    # replaced at deploy time from policy/support.rego (kubectl create configmap --from-file)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: support-agent, namespace: support}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: support-agent}}
+  template:
+    metadata: {labels: {app: support-agent}}
+    spec:
+      serviceAccountName: support-agent
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: ${IMAGE}
+          ports: [{containerPort: 8080}]
+          env:
+            - {name: LLM_PROVIDER, value: vertex}
+            - {name: LLM_MODEL, value: gemini-2.0-flash}
+            - {name: GCP_PROJECT, value: "${PROJECT_ID}"}
+            - {name: GCP_REGION, value: "${REGION}"}
+            - {name: OPA_URL, value: "http://localhost:8181"}
+            - {name: AUDIT_LOG_PATH, value: /tmp/audit.log.jsonl}
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: support-db, key: url}}
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /health, port: 8080}, initialDelaySeconds: 20}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: false,
+                            capabilities: {drop: [ALL]}}
+        - name: opa
+          image: openpolicyagent/opa:latest-static
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=error", "/policy/support.rego"]
+          volumeMounts: [{name: policy, mountPath: /policy, readOnly: true}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}}
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.11.0
+          args: ["--private-ip", "--port=5432", "${SQL_INSTANCE}"]
+          securityContext: {runAsNonRoot: true}
+          resources: {requests: {cpu: 50m, memory: 64Mi}}
+      volumes:
+        - name: policy
+          configMap: {name: opa-policy}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: support-agent, namespace: support}
+spec:
+  selector: {app: support-agent}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: support-agent, namespace: support}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: support-agent}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: support-agent-ingress, namespace: support}
+spec:
+  podSelector: {matchLabels: {app: support-agent}}
+  policyTypes: [Ingress]
+  ingress: [{ports: [{port: 8080}]}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: support-agent
+  namespace: support
+  annotations: {kubernetes.io/ingress.class: gce}
+spec:
+  defaultBackend: {service: {name: support-agent, port: {number: 80}}}
